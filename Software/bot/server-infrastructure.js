@@ -1,6 +1,7 @@
 const defaultStore = require('../api/_lib/discord-infrastructure-store');
+const { fetchRobloxGames } = require('../api/_lib/roblox-games');
 const { setTimeout: delay } = require('node:timers/promises');
-const { compileBlueprint, buildPlan, snapshotHash, channelBody, roleBody, onboardingBody, onboardingQuestions, autoModBody, clone, manifest } = require('./server-blueprint');
+const { compileBlueprint, buildPlan, snapshotHash, channelBody, roleBody, onboardingBody, onboardingQuestions, autoModBody, clone, manifest, same } = require('./server-blueprint');
 const { readRulesScreening, syncRulesScreening } = require('./rules-screening');
 const { ticketsEnabled } = require('./ticket-settings');
 
@@ -37,6 +38,28 @@ function controlWithLayout(control, active) {
             mentionLevelUps: active.spec.levels.mentionLevelUps ?? manifest.levels.mentionLevelUps,
             announcementChannelId: c['level-ups'] }
     };
+}
+
+async function rankGameCategories(games, channels, bindings, fetchGames, logger) {
+    const livePositions = new Map(channels.filter((channel) => channel.type === 4)
+        .sort((a, b) => a.position - b.position || a.id.localeCompare(b.id))
+        .map((channel, index) => [channel.id, index]));
+    const position = (game) => livePositions.get(bindings?.[`category:game-${game.key}`]) ?? livePositions.size;
+    const orderedGames = [...games].sort((a, b) => position(a) - position(b));
+    const universeIds = games.filter((game) => game.universeId !== undefined).map((game) => game.universeId);
+    if (games.length > 1 && universeIds.length) {
+        try {
+            const rows = await fetchGames(universeIds);
+            const playerCounts = new Map(rows.map(({ universeId, playing }) => [universeId, playing]));
+            if (universeIds.some((id) => !Number.isSafeInteger(playerCounts.get(id)) || playerCounts.get(id) < 0)) {
+                throw new Error('Roblox did not return a player count for every linked game.');
+            }
+            orderedGames.sort((a, b) => (playerCounts.get(b.universeId) ?? -1) - (playerCounts.get(a.universeId) ?? -1));
+        } catch (error) {
+            logger.error('[server-infrastructure] Kept the current game category order:', error.message);
+        }
+    }
+    return orderedGames.map((game) => game.key);
 }
 
 function operationPriority(op, blueprint) {
@@ -191,7 +214,8 @@ async function applyPlan({ blueprint, plan, snapshot, rest, saveResources, finis
     return bindings;
 }
 
-function createInfrastructureWorker(client, { store = defaultStore, finishContent, closeTicket, beforeApply, onProgress, logger = console, now = Date.now } = {}) {
+function createInfrastructureWorker(client, { store = defaultStore, finishContent, closeTicket, beforeApply, onProgress,
+    logger = console, now = Date.now, fetchGames = fetchRobloxGames } = {}) {
     let busy = false, lastDriftCheck = 0, dirty = true, currentState = null;
     async function tick(control, ordinarySync) {
         if (busy || !client.isReady()) return;
@@ -215,10 +239,17 @@ function createInfrastructureWorker(client, { store = defaultStore, finishConten
                         const tickets = await store.openTicketIds(blueprint.guildId);
                         const snapshot = await captureSnapshot(client.rest, blueprint.guildId, client.user.id, blueprint.spec);
                         if (job.status === 'previewing') {
-                            const plan = buildPlan(blueprint, snapshot, currentState, tickets);
+                            const gameCategoryOrder = await rankGameCategories(blueprint.spec.games, snapshot.channels,
+                                currentState.resources?.channel, fetchGames, logger);
+                            const planned = compileBlueprint(control, blueprint.spec, gameCategoryOrder);
+                            const plan = buildPlan(planned, snapshot, currentState, tickets);
                             if (job.auto_apply && plan.errors.length) await store.finish(job.id, 'failed', plan.errors.join(' '));
-                            else if (job.auto_apply && !plan.operations.length) await store.finish(job.id, 'succeeded');
-                            else {
+                            else if (job.auto_apply && !plan.operations.length) {
+                                if (!same(currentState.active.gameCategoryOrder ?? blueprint.gameCategoryOrder, gameCategoryOrder)) {
+                                    await store.activate(blueprint.guildId, { ...currentState.active, gameCategoryOrder }, currentState.resources);
+                                }
+                                await store.finish(job.id, 'succeeded');
+                            } else {
                                 // Atomically queue application so closing the browser or restarting loses no authorization.
                                 await store.ready(job.id, plan, job.auto_apply);
                             }
@@ -229,21 +260,23 @@ function createInfrastructureWorker(client, { store = defaultStore, finishConten
                                 return;
                             }
                             // Recompute trusted operations; never execute plan data supplied by a browser.
-                            const plan = buildPlan(blueprint, snapshot, currentState, tickets);
+                            const planned = compileBlueprint(control, blueprint.spec, job.plan.gameCategoryOrder);
+                            const plan = buildPlan(planned, snapshot, currentState, tickets);
                             if (plan.errors.length) throw new Error(plan.errors.join(' '));
                             lease.assertHeld();
                             await store.beginApply(blueprint.guildId, plan.bindings);
                             currentState = { ...currentState, maintenance: true };
                             await beforeApply?.();
-                            const bindings = await applyPlan({ blueprint, plan, snapshot, rest: client.rest,
+                            const bindings = await applyPlan({ blueprint: planned, plan, snapshot, rest: client.rest,
                                 guard: lease.assertHeld,
                                 saveResources: (resources) => store.saveResources(blueprint.guildId, resources),
                                 progress: async (entry) => { await store.progress(job.id, entry); await onProgress?.(); },
                                 finishContent: (active) => finishContent(active, job.actor), closeTicket });
                             const live = await captureSnapshot(client.rest, blueprint.guildId, client.user.id, blueprint.spec);
-                            const verified = buildPlan(blueprint, live, { initialized: true, resources: bindings, active: { version: blueprint.version } }, await store.openTicketIds(blueprint.guildId));
+                            const verified = buildPlan(planned, live, { initialized: true, resources: bindings, active: { version: blueprint.version } }, await store.openTicketIds(blueprint.guildId));
                             if (verified.errors.length || verified.operations.length) throw new Error(`Verification found remaining changes: ${[...verified.errors, ...verified.operations.map((op) => op.label)].slice(0, 8).join('; ')}. Click Deploy again to finish.`);
-                            await store.activate(blueprint.guildId, { version: blueprint.version, spec: blueprint.spec, bindings }, bindings);
+                            await store.activate(blueprint.guildId, { version: blueprint.version, spec: blueprint.spec, bindings,
+                                gameCategoryOrder: planned.gameCategoryOrder }, bindings);
                             await store.finish(job.id, 'succeeded');
                             dirty = false; lastDriftCheck = now();
                         }
@@ -258,7 +291,7 @@ function createInfrastructureWorker(client, { store = defaultStore, finishConten
                 await ordinarySync?.(effective);
                 // Event-driven invalidation plus a periodic refresh also catches events lost on reconnect.
                 if (currentState.initialized && now() - lastDriftCheck > (dirty ? 30_000 : 5 * 60_000)) {
-                    const deployed = compileBlueprint(control, currentState.active.spec);
+                    const deployed = compileBlueprint(control, currentState.active.spec, currentState.active.gameCategoryOrder);
                     const live = await captureSnapshot(client.rest, blueprint.guildId, client.user.id, deployed.spec);
                     const plan = buildPlan(deployed, live, currentState, await store.openTicketIds(blueprint.guildId));
                     await store.setDrift(blueprint.guildId, plan.operations.length || plan.errors.length ? {

@@ -5,7 +5,7 @@ const { screeningFields, screeningMatches } = require('./rules-screening');
 const { ticketsEnabled } = require('./ticket-settings');
 
 // Increment when the interpretation of server.json changes. Web and worker must agree.
-const ENGINE_VERSION = 17;
+const ENGINE_VERSION = 22;
 const TYPES = { text: 0, voice: 2, category: 4, announcement: 5, forum: 15 };
 const bit = (name) => name === 'BypassSlowmode' ? 1n << 52n : name === 'PinMessages' ? 1n << 51n : P[name];
 function permissions(names) {
@@ -24,8 +24,9 @@ const same = (a, b) => JSON.stringify(stable(a)) === JSON.stringify(stable(b));
 const clone = (value) => JSON.parse(JSON.stringify(value));
 const reference = (kind, key) => `$${kind}:${key}`;
 
-const COMMON = ['ViewChannel', 'SendMessages', 'SendMessagesInThreads', 'ReadMessageHistory', 'AddReactions',
-    'AttachFiles', 'UseExternalEmojis', 'UseExternalStickers', 'Connect', 'Speak', 'Stream', 'UseVAD', 'UseApplicationCommands'];
+const COMMON = ['ViewChannel', 'SendMessages', 'SendMessagesInThreads', 'CreatePublicThreads', 'SendVoiceMessages', 'SendPolls', 'ReadMessageHistory', 'AddReactions',
+    'AttachFiles', 'UseExternalEmojis', 'UseExternalStickers', 'CreateInstantInvite', 'Connect', 'Speak', 'Stream', 'UseVAD', 'UseSoundboard', 'UseExternalSounds',
+    'UseEmbeddedActivities', 'UseApplicationCommands', 'UseExternalApps'];
 const STAFF = ['ModerateMembers', 'ManageMessages', 'ViewAuditLog', 'MuteMembers',
     'DeafenMembers', 'MoveMembers', 'EmbedLinks', 'BypassSlowmode'];
 const WRITE = ['SendMessages', 'SendMessagesInThreads', 'CreatePublicThreads', 'CreatePrivateThreads', 'SendVoiceMessages', 'SendPolls'];
@@ -87,6 +88,10 @@ function validateManifest(spec) {
         if (new Set(keys).size !== keys.length || keys.some((key) => !/^[a-z0-9-]+$/.test(key))) throw new Error('Blueprint keys must be unique, stable identifiers.');
     }
     if (!spec.games.length || spec.games.length > 20) throw new Error('The server requires between 1 and 20 games.');
+    const universeIds = spec.games.filter((game) => game.universeId !== undefined).map((game) => game.universeId);
+    if (new Set(universeIds).size !== universeIds.length || universeIds.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
+        throw new Error('Roblox game universe IDs must be unique positive integers.');
+    }
     if (spec.onboarding?.syncRulesScreening !== undefined && typeof spec.onboarding.syncRulesScreening !== 'boolean') {
         throw new Error('onboarding.syncRulesScreening must be a boolean.');
     }
@@ -104,7 +109,7 @@ function validateManifest(spec) {
     if (!same(spec.levels.milestones, [5, 10, 15, 25, 50, 75, 100]) || !spec.levels.preservePermissions) throw new Error('Existing level milestones and permission behaviour must be preserved.');
 }
 
-function compileBlueprint(control = {}, spec = manifest) {
+function compileBlueprint(control = {}, spec = manifest, gameCategoryOrder = []) {
     validateManifest(spec);
     const hasTickets = ticketsEnabled(spec);
     const threshold = Number(spec.levels.attachmentUnlockLevel ?? 5);
@@ -125,7 +130,9 @@ function compileBlueprint(control = {}, spec = manifest) {
     }
     for (const notice of spec.notifications) roles.push({ key: `ping-${notice.key}`, name: notice.name, color: 0, hoist: false, mentionable: false, permissions: '0' });
     if (new Set(roles.map((role) => role.name.toLowerCase())).size !== roles.length || roles.some((role) => !Number.isInteger(role.color) || role.color < 0 || role.color > 0xffffff)) throw new Error('Role names must be unique and colors must be valid RGB values.');
-    const categories = spec.categories.filter(category => hasTickets || (category.key !== 'tickets' && !category.dynamicTickets)).flatMap((category) => category.games ? spec.games.map((game) => ({
+    const positions = new Map(gameCategoryOrder.map((key, index) => [key, index]));
+    const orderedGames = [...spec.games].sort((a, b) => (positions.get(a.key) ?? positions.size) - (positions.get(b.key) ?? positions.size));
+    const categories = spec.categories.filter(category => hasTickets || (category.key !== 'tickets' && !category.dynamicTickets)).flatMap((category) => category.games ? orderedGames.map((game) => ({
         key: `game-${game.key}`, name: game.name,
         channels: spec.gameChannels.map((channel) => ({ ...clone(channel), key: `${game.key}/${channel.key}`, game: game.key }))
     })) : [clone(category)]);
@@ -167,7 +174,8 @@ function compileBlueprint(control = {}, spec = manifest) {
         defaultChannelKeys.some((key) => !publicChannels.some((channel) => channel.key === key))) {
         throw new Error('Onboarding defaults must be public, public-non-game or a list of distinct public channel keys.');
     }
-    const result = { spec: clone(spec), guildId: spec.guildId, roles, channels, defaultChannelKeys, levelUnlock: threshold, everyonePermissions };
+    const result = { spec: clone(spec), guildId: spec.guildId, roles, channels, defaultChannelKeys, levelUnlock: threshold, everyonePermissions,
+        gameCategoryOrder: orderedGames.map((game) => game.key) };
     result.version = hash({ engine: ENGINE_VERSION, spec, threshold });
     return result;
 }
@@ -406,6 +414,7 @@ function buildPlan(blueprint, snapshot, state = {}, ticketIds = []) {
     bindings.role = Object.fromEntries(Object.entries(bindings.role).filter(([key]) => ['owner', 'bot'].includes(key) || blueprint.roles.some((role) => role.key === key)));
     bindings.channel = Object.fromEntries(Object.entries(bindings.channel).filter(([key]) => blueprint.channels.some((channel) => channel.key === key)));
     return { initial, version: blueprint.version, fingerprint: snapshotHash(snapshot, ticketIds, initial), operations, errors, notes, bindings,
+        gameCategoryOrder: blueprint.gameCategoryOrder,
         counts: { create: operations.filter((op) => ['role', 'channel'].includes(op.kind) && !op.id).length,
             remove: operations.filter((op) => op.kind.startsWith('delete_') || op.kind === 'remove_bot').length,
             update: operations.filter((op) => !op.kind.startsWith('delete_') && op.kind !== 'remove_bot' && !(['role', 'channel'].includes(op.kind) && !op.id)).length } };

@@ -173,7 +173,7 @@ function effective(blueprint, channelKey, keys) {
     return (bits & ~deny) | allow;
 }
 
-test('the layout has 8 categories, 34 channels and no ticket resources, with 13 Days to Escape below Dig for Eggs', () => {
+test('the layout has 8 categories, 34 channels and no ticket resources, with a fixed section for both games', () => {
     const blueprint = compileBlueprint(control);
     assert.equal(blueprint.channels.filter((channel) => channel.type === 4).length, 8);
     assert.equal(blueprint.channels.filter((channel) => channel.type !== 4).length, 34);
@@ -203,6 +203,42 @@ test('Staff can moderate members and messages but cannot change infrastructure o
     }
     assert.equal(effective(blueprint, 'dig-for-eggs/bug-reports', ['staff']) & P.ManageThreads, 0n);
     assert.equal(effective(blueprint, 'staff-chat', []) & P.ViewChannel, 0n);
+});
+
+test('deployment grants everyone voice messages while preserving read-only channels', async () => {
+    const blueprint = compileBlueprint(control), fake = fakeDiscord();
+    const { state } = await deploy(fake);
+    assert.ok(BigInt(fake.server.roles.find(role => role.id === GUILD).permissions) & P.SendVoiceMessages);
+    assert.ok(effective(blueprint, 'general-chat', []) & P.SendVoiceMessages);
+    assert.equal(effective(blueprint, 'rules', []) & P.SendVoiceMessages, 0n);
+    const snapshot = await captureSnapshot(fake.rest, GUILD, BOT, blueprint.spec);
+    assert.deepEqual(buildPlan(blueprint, snapshot, state).operations, []);
+});
+
+test('everyone can use activities and create public threads without gaining nickname permission', async () => {
+    const blueprint = compileBlueprint(control), fake = fakeDiscord();
+    await deploy(fake);
+    const permissions = BigInt(fake.server.roles.find(role => role.id === GUILD).permissions);
+    assert.ok(permissions & P.UseEmbeddedActivities);
+    assert.ok(permissions & P.CreatePublicThreads);
+    assert.equal(permissions & P.ChangeNickname, 0n);
+    assert.ok(effective(blueprint, 'general-chat', []) & P.CreatePublicThreads);
+    assert.ok(effective(blueprint, 'lounge-1', []) & P.UseEmbeddedActivities);
+    assert.equal(effective(blueprint, 'rules', []) & P.CreatePublicThreads, 0n);
+    assert.equal(effective(blueprint, 'honeypot', []) & P.CreatePublicThreads, 0n);
+});
+
+test('everyone can create polls and invites, use soundboard, external sounds and external apps', async () => {
+    const blueprint = compileBlueprint(control), fake = fakeDiscord();
+    await deploy(fake);
+    const permissions = BigInt(fake.server.roles.find(role => role.id === GUILD).permissions);
+    for (const permission of [P.SendPolls, P.CreateInstantInvite, P.UseSoundboard, P.UseExternalSounds, P.UseExternalApps]) assert.ok(permissions & permission);
+    assert.ok(effective(blueprint, 'general-chat', []) & P.SendPolls);
+    assert.ok(effective(blueprint, 'lounge-1', []) & P.UseSoundboard);
+    assert.ok(effective(blueprint, 'lounge-1', []) & P.UseExternalSounds);
+    assert.equal(effective(blueprint, 'rules', []) & P.SendPolls, 0n);
+    assert.equal(effective(blueprint, 'polls-feedback', []) & P.SendPolls, 0n);
+    assert.equal(permissions & P.ChangeNickname, 0n);
 });
 
 test('native mention permissions allow members to ping Staff and reserve mass mentions for administrators', async () => {
@@ -806,9 +842,10 @@ function memoryStore() {
         setDrift: async (_guild, drift) => { state.drift = drift; }
     };
 }
-function workerFor(fake, store) {
+function workerFor(fake, store, options = {}) {
     const client = { rest: fake.rest, isReady: () => true, user: { id: BOT }, guilds: { cache: new Map([[GUILD, {}]]) } };
-    return createInfrastructureWorker(client, { store, finishContent: async () => {}, closeTicket: async () => {}, logger: { error() {} } });
+    return createInfrastructureWorker(client, { store, finishContent: async () => {}, closeTicket: async () => {}, logger: { error() {} },
+        fetchGames: async (ids) => ids.map((universeId) => ({ universeId, playing: 0 })), ...options });
 }
 function queue(store, name) { const job = { id: name, version: compileBlueprint(control).version, status: 'preview_queued', actor: { id: 'owner' } }; store.jobs.push(job); return job; }
 
@@ -833,10 +870,8 @@ test('an acceptance form edited after preview invalidates deployment before any 
 
 test('screening access errors fail preflight without writes; rejected edits never activate or publish new channel rules', async () => {
     const fake = fakeDiscord(), store = memoryStore();
-    const client = { rest: fake.rest, isReady: () => true, user: { id: BOT }, guilds: { cache: new Map([[GUILD, {}]]) } };
     let published = false;
-    const worker = createInfrastructureWorker(client, { store, closeTicket: async () => {}, logger: { error() {} },
-        finishContent: async () => { published = true; } });
+    const worker = workerFor(fake, store, { finishContent: async () => { published = true; } });
     const get = fake.rest.get;
     fake.rest.get = async path => { if (path.endsWith('/member-verification')) throw new Error('Forbidden'); return get(path); };
     const failedRead = queue(store, 'screening-read'); failedRead.auto_apply = true;
@@ -880,6 +915,78 @@ test('one deploy request prepares and applies without another browser request; b
     await workerFor(blocked, blockedStore).tick(control);
     assert.equal(blockedJob.status, 'failed'); assert.match(blockedJob.error, /Owner/);
     assert.equal(blocked.server.writes.length, 0);
+});
+
+test('deploy orders existing game categories by live CCU and keeps the reviewed order through verification and drift checks', async () => {
+    const fake = fakeDiscord(), store = memoryStore();
+    const { state } = await deploy(fake);
+    Object.assign(store.state, state);
+    const { channel: channelIds } = state.resources;
+    const eggChat = channelIds['dig-for-eggs/chat'], escapeChat = channelIds['13-days-to-escape/chat'];
+    fake.server.messages.get(eggChat).push('Egg chat history');
+    fake.server.messages.get(escapeChat).push('Escape chat history');
+
+    let checks = 0, now = Date.now(), playerCounts = [3, 15], offline = false;
+    const worker = workerFor(fake, store, { now: () => now, fetchGames: async (ids) => {
+        checks++;
+        assert.deepEqual(ids, [10765013362, 10769941703]);
+        if (offline) throw new Error('Roblox unavailable');
+        return playerCounts.map((playing, index) => ({ universeId: ids[index], playing })).reverse();
+    } });
+    const order = () => fake.server.channels.filter(channel => channel.type === 4)
+        .sort((a, b) => a.position - b.position).map(channel => channel.name);
+    const kickoff = (id) => Object.assign(queue(store, id), { auto_apply: true });
+    const writes = fake.server.writes.length;
+    const job = kickoff('rank-games');
+    await worker.tick(control);
+    assert.equal(job.status, 'deploy_queued');
+    assert.equal(fake.server.writes.length, writes);
+    const ranked = ['13-days-to-escape', 'dig-for-eggs'];
+    assert.deepEqual(job.plan.gameCategoryOrder, ranked);
+    assert.deepEqual(job.plan.operations.map(op => op.kind), ['sort_channels', 'content']);
+
+    playerCounts = [90, 2];
+    await worker.tick(control);
+    assert.equal(job.status, 'succeeded', job.error);
+    assert.equal(checks, 1);
+    assert.deepEqual(store.state.active.gameCategoryOrder, ranked);
+    assert.deepEqual(order(), ['Staff', 'Info', 'IGNORE', 'Announcements', '13 Days to Escape', 'Dig for Eggs', 'General', 'Voice']);
+    assert.deepEqual(store.state.resources.channel, channelIds);
+    assert.deepEqual(fake.server.messages.get(eggChat), ['Egg chat history']);
+    assert.deepEqual(fake.server.messages.get(escapeChat), ['Escape chat history']);
+
+    worker.markDirty();
+    now += 31_000;
+    await worker.tick(control);
+    assert.equal(store.state.drift, null);
+    assert.equal(checks, 1);
+
+    const rankedWrites = fake.server.writes.length;
+    playerCounts = [0, 0];
+    const tie = kickoff('tied');
+    await worker.tick(control);
+    assert.equal(tie.status, 'succeeded');
+    playerCounts = [50];
+    const partial = kickoff('partial');
+    await worker.tick(control);
+    assert.equal(partial.status, 'succeeded');
+    offline = true;
+    const unavailable = kickoff('unavailable');
+    await worker.tick(control);
+    assert.equal(unavailable.status, 'succeeded');
+    assert.equal(fake.server.writes.length, rankedWrites);
+    assert.deepEqual(store.state.active.gameCategoryOrder, ranked);
+    assert.equal(checks, 4);
+
+    offline = false;
+    playerCounts = [90, 2];
+    const later = kickoff('new-player-counts');
+    await worker.tick(control);
+    await worker.tick(control);
+    assert.equal(later.status, 'succeeded', later.error);
+    assert.equal(checks, 5);
+    assert.deepEqual(store.state.active.gameCategoryOrder, ['dig-for-eggs', '13-days-to-escape']);
+    assert.deepEqual(order().slice(4, 6), ['Dig for Eggs', '13 Days to Escape']);
 });
 
 test('interrupted rebuilds checkpoint new IDs; a fresh preview finishes without wiping newly retained channels', async () => {

@@ -28,7 +28,7 @@ async function fetchRobloxGames(universeIds) {
         name: typeof (row && row.name) === 'string' ? row.name.trim() : '',
         description: typeof (row && row.description) === 'string' ? row.description.trim() : '',
         visits: Number(row && row.visits),
-        playing: Number(row && row.playing)
+        playing: Number(row?.playing ?? NaN)
     }));
 }
 
