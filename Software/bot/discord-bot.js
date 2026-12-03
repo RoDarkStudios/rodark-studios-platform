@@ -154,8 +154,7 @@ function createClient() {
         intents: [
             GatewayIntentBits.Guilds,
             GatewayIntentBits.GuildMessages,
-            GatewayIntentBits.AutoModerationConfiguration,
-            GatewayIntentBits.MessageContent
+            GatewayIntentBits.AutoModerationConfiguration
         ]
     });
     const nextHoneypot = createHoneypotSystem(nextClient);
